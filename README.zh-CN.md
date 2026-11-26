@@ -44,8 +44,8 @@ Benchy v1：2,185 输入、256 输出，greedy。
 | GPU 图像编码器驻留 | 128K | **44.29 tok/s** | **47.59–51.50 tok/s** |
 
 128K 表示配置容量，上述测试使用短提示词；重复请求复用 2,182 个输入 token。
-历史 WebUI 写作实测（10 月 30 日，engine 0.1.54）：128K 上下文容量，关闭 MCP tools 和 vision，24-token 提示词生成
-7,144 token，平均 decode **38.2 tok/s**。
+WebUI 写作实测（11 月 26 日，engine 0.1.69）：128K 上下文容量，关闭 MCP tools 和 vision，24-token 提示词生成
+6,870 token，平均解码速度 **41.6 tok/s**。
 
 `terminal/tools/strata_bench.py`（64K、GPU vision 驻留、每项三次，取中位数）：短聊天 decode **39.3 tok/s**，
 4K / 16K prefill **1050.8 / 1412.4 tok/s**，agent TTFT **4.79 s**。

@@ -191,21 +191,21 @@ Speeds are engine-reported; TTFT is measured client-side. Values are medians wit
 Agent follow-up cache hit rate was 65.5%. Earlier-turn tokens re-read per session were 1 (0–73). The agent workload reads documents from the measured checkout.
 Output caps were 100 tokens for chat, 24 for fresh prompts and 64 per agent turn.
 
-### Historical WebUI writing (2026-10-30)
+### WebUI writing (2026-11-26)
 
-A user-run WebUI writing request on engine 0.1.54 on 2026-10-30, on the same PC and model, with MCP tools and vision
-turned off. Context capacity was 131,072; the actual prompt was short and reused no tokens.
+On 2026-11-26, the WebUI ran engine 0.1.69 on the same PC and model with MCP tools and vision turned off.
+Context capacity was 131,072 tokens. The engine read all 24 prompt tokens.
 
 | Input tokens | Generated tokens | Prompt time | Prefill (tok/s) | Decode time | Decode (tok/s) |
 |---:|---:|---:|---:|---:|---:|
-| 24 | 7,144 | 1.014 s | 23.7 | 187.009 s | **38.2** |
+| 24 | 6,870 | 1.076 s | 22.3 | 164.960 s | **41.6** |
 
 Settings: `--expert-cache 3400 --prefill 8192 --prefill-borrow --vram-reserve-mib 700`;
 INT8 KV with 20,480 resident cells, MTP spec 4 / min-p 0.5, PCIe fraction 0.37 and full pageable RAM
-expert residency. The environment settings were the same as above, with 13 CPU workers plus the host thread. The actual cache held
-3,556 slots / 4.78 GiB in VRAM and 31.80 GiB in RAM; loaded free VRAM was 1501 MiB.
+expert residency. The engine used 13 CPU workers plus the host thread. The actual cache held
+3,556 slots / 4.78 GiB in VRAM and 31.51 GiB in RAM. After loading, 1,215 MiB of VRAM remained free.
 
-Expert-cache hits were 79.2%; MTP accepted 3,410 of 6,451 drafts (**52.9%**). Expert blob reads from
+The expert-cache hit rate was 80.5%. MTP accepted 3,055 of 5,871 drafts (**52.0%**). Expert blob reads from
 files were zero.
 
 ## Limits

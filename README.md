@@ -51,8 +51,8 @@ no RAM budget limit. Benchy v1: 2,185 input tokens, 256 output tokens, greedy.
 | GPU vision loaded | 128K | **44.29 tok/s** | **47.59–51.50 tok/s** |
 
 128K is the configured capacity; these tests used short prompts. Repeats reused 2,182 input tokens.
-In the October 30 WebUI writing session on engine 0.1.54 with 128K context capacity, MCP tools and vision off, a 24-token prompt
-generated 7,144 tokens at **38.2 tok/s**.
+In the November 26 WebUI writing session on engine 0.1.69 with 128K context capacity, MCP tools and vision off, a 24-token prompt
+generated 6,870 tokens at **41.6 tok/s**.
 
 `terminal/tools/strata_bench.py` (64K, GPU vision loaded, three runs, medians): short-chat decode **39.3 tok/s**,
 4K / 16K prefill **1050.8 / 1412.4 tok/s**, agent TTFT **4.79 s**.
