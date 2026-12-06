@@ -1071,7 +1071,7 @@ bool Verifier::record_window(int T, dpct::queue_ptr cs, std::string &err) {
     const int tb_[2] = {0, (T + 1) / 2}, te_[2] = {G == 2 ? (T + 1) / 2 : T, T};
     // S26 STRATA_LFUSE=1: where the shared expert's gate / scale fusions apply (the paths they replace are the ones taken)
     auto lfuse_on = [&](int n) {
-        return g_lfuse() && ar_on() && native_moe_combine_enabled() && dec_batch && n > 1 && n <= 8 &&
+        return g_lfuse() && native_moe_combine_enabled() && dec_batch && n > 1 && n <= 8 &&
                shared_expert_native_bf16_enabled();
     };
     bool sg_gated_[2] = {false, false};   // per group: the combine applies the shared gate
@@ -1592,33 +1592,44 @@ bool Verifier::record_window(int T, dpct::queue_ptr cs, std::string &err) {
         // S26 STRATA_LFUSE=1: the shared expert's gate row rides in the router GEMV launch, its sigmoid + row scale
         // move into the combine, gate + up share one launch (all bitwise; resident combine path, 2-8 rows only)
         const WeightRef* w_sgi = lfuse_on(n) && g_lfuse_gate() ? v.get("ffn_gate_inp_shexp.weight") : nullptr;
+        const float rp = g_route_prior();
+        const bool use_rp = rp > 0.0f && hits_.d_res != nullptr && NE <= 512 && K <= 32;
         bool sg_ready = false;
-        if (dec_batch && n > 1 && w_router != nullptr && native_router_enabled() && (NE == 512 || NE == 256) && K == 10) {
-            try {   // SYCL port: the fused multi-token router for 256 experts as well (it was 512-only)
+        if (dec_batch && n > 1 && w_router != nullptr && native_router_enabled() && (NE == 512 || NE == 256) &&
+            (K == 10 || use_rp || K == 8)) {
+            try {   // SYCL port: fused multi-token router for 256/512 experts (incl. q4_lite K=8); skip wasted topk when route_prior overwrites
                 if (w_sgi != nullptr)
                     sg_ready = bf16_gemv_fp32_mmvf_multi_aux(mixed_ + tb * N, N, (const uint16_t*) w_router->data,
                                                              logits_ + tb * NE, NE, N, NE, n,
                                                              (const uint16_t*) w_sgi->data, sh_g_ + tb, 1, cs);
                 if (!sg_ready)
-                bf16_gemv_fp32_mmvf_multi(mixed_ + tb * N, N, (const uint16_t*) w_router->data, logits_ + tb * NE, NE, N,
-                                          NE, n, cs);
-                native_router_top10_multi_ne(logits_ + tb * NE, ids_ + tb * K, w_ + tb * K, n, (int) NE, cs);
+                    bf16_gemv_fp32_mmvf_multi(mixed_ + tb * N, N, (const uint16_t*) w_router->data, logits_ + tb * NE, NE, N,
+                                              NE, n, cs);
+                if (use_rp)
+                    route_prior_topk(logits_ + tb * NE, hits_.d_res + l * g.n_expert, rp, (int) NE, (int) K,
+                                     ids_ + tb * K, w_ + tb * K, n, cs);
+                else if (K == 10)
+                    native_router_top10_multi_ne(logits_ + tb * NE, ids_ + tb * K, w_ + tb * K, n, (int) NE, cs);
+                else
+                    router_top10(logits_ + tb * NE, n, (int) NE, (int) K, ids_ + tb * K, w_ + tb * K, cs);
             } catch (const std::exception& e) { err = "verify router: " + std::string(e.what()); return false; }
         } else if (dec_batch) {
-            // Batched multi-token router (one multi-column BF16 projection + one top-k across the window,
-            // bitwise equal to the per-token calls) for non-(512/256, K=10) shapes such as q4_lite (256, K=8).
             if (!moe_route_window(wt, g, l, K, ss.moe, mixed_ + tb * N, logits_ + tb * NE, ids_ + tb * K, w_ + tb * K, n,
                                   cs, err))
                 return false;
-        } else
-        for (int t = tb; t < te; ++t) {
-            MoEBuffers mb = ss.moe;
-            mb.logits = logits_ + t * NE; mb.ids = ids_ + t * K; mb.weights = w_ + t * K;
-            if (!moe_route(wt, g, l, K, mb, mixed_ + t * N, cs, err, nullptr)) return false;
+            if (use_rp)
+                route_prior_topk(logits_ + tb * NE, hits_.d_res + l * g.n_expert, rp, (int) NE, (int) K,
+                                 ids_ + tb * K, w_ + tb * K, n, cs);
+        } else {
+            for (int t = tb; t < te; ++t) {
+                MoEBuffers mb = ss.moe;
+                mb.logits = logits_ + t * NE; mb.ids = ids_ + t * K; mb.weights = w_ + t * K;
+                if (!moe_route(wt, g, l, K, mb, mixed_ + t * N, cs, err, nullptr)) return false;
+            }
+            if (use_rp)
+                route_prior_topk(logits_ + tb * NE, hits_.d_res + l * g.n_expert, rp, (int) NE, (int) K,
+                                 ids_ + tb * K, w_ + tb * K, n, cs);
         }
-        if (const float rp = g_route_prior(); rp > 0.0f && hits_.d_res != nullptr && NE <= 512 && K <= 32)
-            route_prior_topk(logits_ + tb * NE, hits_.d_res + l * g.n_expert, rp, (int) NE, (int) K,
-                             ids_ + tb * K, w_ + tb * K, n, cs);
         if (expert_usage_counts_d_)
             count_expert_routes(cs, ids_ + tb * K, (int)(n * K), (int)l,
                                 (int)g.n_expert, expert_usage_counts_d_);

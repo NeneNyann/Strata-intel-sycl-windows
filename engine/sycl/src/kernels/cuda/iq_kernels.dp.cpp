@@ -1553,8 +1553,13 @@ template<> struct Split<23> {   // IQ4_XS
     static W load(const void* __restrict__ vbq, int kbx, int iqs, const uint32_t* __restrict__ = nullptr) {
         const block_iq4_xs* bq4 = (const block_iq4_xs*) vbq + kbx;
         W r;
-#pragma unroll
-        for (int j = 0; j < 4; ++j) r.v[j] = iq4nl_pair(get_int_b4(bq4->qs, iqs + j));   // SYCL port: = get_int_from_table_16(q)
+        const sycl::int2* qs2 = reinterpret_cast<const sycl::int2*>(bq4->qs + 4 * iqs);
+        const sycl::int2 q0 = qs2[0];
+        const sycl::int2 q1 = qs2[1];
+        r.v[0] = iq4nl_pair(q0.x());
+        r.v[1] = iq4nl_pair(q0.y());
+        r.v[2] = iq4nl_pair(q1.x());
+        r.v[3] = iq4nl_pair(q1.y());
         r.ls = ((bq4->scales_l[iqs / 8] >> (iqs & 0x04)) & 0x0F) | (((bq4->scales_h >> (iqs / 2)) & 0x03) << 4);
         r.dw = sycl::vec<sycl::half, 1>(bq4->d)
                    .convert<float, sycl::rounding_mode::automatic>()[0];

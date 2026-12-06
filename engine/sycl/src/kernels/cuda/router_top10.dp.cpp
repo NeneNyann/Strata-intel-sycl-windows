@@ -945,11 +945,12 @@ catch (sycl::exception const &exc) {
   std::exit(1);
 }
 
-void route_prior_topk(const float* logits, const int32_t* res_layer, float lambda, int n_expert, int k,
-                      int32_t* ids, float* weights, int n_tokens, void* stream) try {
-    if (n_tokens <= 0 || n_expert <= 0 || n_expert > 512 || k <= 0 || k > 32 || lambda <= 0.0f) return;
-    auto& q = *strata::q_of(stream);
-    q.parallel_for<class route_prior_topk_sycl>(
+template <int PER> class route_prior_topk_sycl_t;
+
+template <int PER>
+static void route_prior_topk_impl(sycl::queue& q, const float* logits, const int32_t* res_layer, float lambda,
+                                  int n_expert, int k, int32_t* ids, float* weights, int n_tokens) {
+    q.parallel_for<route_prior_topk_sycl_t<PER>>(
         sycl::nd_range<1>(sycl::range<1>((size_t) n_tokens * 32), sycl::range<1>(32)),
         [=](sycl::nd_item<1> item) [[sycl::reqd_sub_group_size(32)]] {
             const int tok = (int) item.get_group(0);
@@ -958,10 +959,10 @@ void route_prior_topk(const float* logits, const int32_t* res_layer, float lambd
             const float* lg = logits + (size_t) tok * (size_t) n_expert;
             int32_t* id = ids + (size_t) tok * (size_t) k;
             float* w = weights + (size_t) tok * (size_t) k;
-            float p[16], s[16];
+            float p[PER], s[PER];
             float mx = -INFINITY;
 #pragma unroll
-            for (int i = 0; i < 16; ++i) {
+            for (int i = 0; i < PER; ++i) {
                 const int e = lane + 32 * i;
                 if (e < n_expert) {
                     p[i] = lg[e];
@@ -972,7 +973,7 @@ void route_prior_topk(const float* logits, const int32_t* res_layer, float lambd
             }
             mx = sycl::reduce_over_group(sg, mx, sycl::maximum<float>());
 #pragma unroll
-            for (int i = 0; i < 16; ++i) {
+            for (int i = 0; i < PER; ++i) {
                 const int e = lane + 32 * i;
                 if (e < n_expert) {
                     s[i] = p[i] + (res_layer[e] >= 0 ? lambda : 0.0f);
@@ -988,7 +989,7 @@ void route_prior_topk(const float* logits, const int32_t* res_layer, float lambd
                 float best = -FLT_MAX, bp = 0.0f;
                 int be = 1 << 30;
 #pragma unroll
-                for (int i = 0; i < 16; ++i) {
+                for (int i = 0; i < PER; ++i) {
                     const int e = lane + 32 * i;
                     if (e < n_expert && s[i] > best) { best = s[i]; be = e; bp = p[i]; }
                 }
@@ -1009,6 +1010,16 @@ void route_prior_topk(const float* logits, const int32_t* res_layer, float lambd
                 w[lane] = sel_p / sel_sum;
             }
         });
+}
+
+void route_prior_topk(const float* logits, const int32_t* res_layer, float lambda, int n_expert, int k,
+                      int32_t* ids, float* weights, int n_tokens, void* stream) try {
+    if (n_tokens <= 0 || n_expert <= 0 || n_expert > 512 || k <= 0 || k > 32 || lambda <= 0.0f) return;
+    auto& q = *strata::q_of(stream);
+    if (n_expert <= 256)
+        route_prior_topk_impl<8>(q, logits, res_layer, lambda, n_expert, k, ids, weights, n_tokens);
+    else
+        route_prior_topk_impl<16>(q, logits, res_layer, lambda, n_expert, k, ids, weights, n_tokens);
     if (stream == nullptr) q.wait_and_throw();
 }
 catch (sycl::exception const &exc) {
