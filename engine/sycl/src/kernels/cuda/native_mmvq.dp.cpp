@@ -1880,12 +1880,14 @@ using WideIQ4Lookup = WideIQ4LookupProbe<false>;
 // are loaded once (act) and used by the RPW rows (dot); a row's lanes, its k order and its butterfly are the
 // one-row kernel's, so every output is the same bits. At 2-4 columns the one-row kernel reads ~5x its weight bytes
 // in activations (each row re-reads the whole vector per column).
-template <typename F, int NCOLS, int RPW>
+template <typename F, int NCOLS, int RPW, int SG = 32>
 void native_mmvq_wide_rpw_kernel(const typename F::Block* __restrict__ w, const Q81Block* __restrict__ x,
                                  float* __restrict__ y, int n_in, int n_out) {
+    constexpr int SGS = 128 / SG;
+    constexpr int BPS = SG / 8;
     auto item = sycl::ext::oneapi::this_work_item::get_nd_item<3>();
     const int lane = int(item.get_local_id(2)), warp = int(item.get_local_id(1));
-    const int row0 = (int(item.get_group(2)) * WARPS + warp) * RPW;
+    const int row0 = (int(item.get_group(2)) * SGS + warp) * RPW;
     if (row0 >= n_out) return;
     const int blocks_per_row = n_in / QK, x_stride = n_in / Q8K;
     const int g = lane & 7, sub = lane >> 3;
@@ -1893,7 +1895,7 @@ void native_mmvq_wide_rpw_kernel(const typename F::Block* __restrict__ w, const 
 #pragma unroll
     for (int r = 0; r < RPW; ++r) wr[r] = w + std::size_t(row0 + (row0 + r < n_out ? r : 0)) * blocks_per_row;
     float acc[RPW][NCOLS] = {};
-    for (int kbx = sub; kbx < blocks_per_row; kbx += 4) {
+    for (int kbx = sub; kbx < blocks_per_row; kbx += BPS) {
         typename F::W wv[RPW];
 #pragma unroll
         for (int r = 0; r < RPW; ++r) wv[r] = F::load(wr[r] + kbx, g);
@@ -1911,7 +1913,7 @@ void native_mmvq_wide_rpw_kernel(const typename F::Block* __restrict__ w, const 
         for (int j = 0; j < NCOLS; ++j) {
             float v = acc[r][j];
 #pragma unroll
-            for (int o = WARP / 2; o > 0; o >>= 1) v += sycl::permute_group_by_xor(sg, v, o);
+            for (int o = SG / 2; o > 0; o >>= 1) v += sycl::permute_group_by_xor(sg, v, o);
             if (lane == 0 && row0 + r < n_out) y[std::size_t(j) * n_out + row0 + r] = v;
         }
 }
@@ -1980,6 +1982,25 @@ void launch_wide(const void* weights, const void* x_q8_1, float* y, int n_in, in
                 return true;
             }();
             (void) note;
+        }
+    }
+    if constexpr (std::is_same_v<F, WideQ4K> || std::is_same_v<F, WideQ5K>) {
+        static const bool sg16 = strata::bm_default_on("STRATA_MMVQ_WIDEK_SG16", s->get_device(), true);
+        if (sg16 && strata::intel_gpu_gen(s->get_device()) == strata::IntelGpuGen::Battlemage) {
+            if (rpw == 2) {
+                const unsigned b = unsigned((std::size_t(n_out) + 15) / 16);
+                strata::kprof::kp(s, __FILE__, __func__, __LINE__)->template parallel_for<dpct_kernel_name<class native_mmvq_wide_sg16_rpw, F, dpct_kernel_scalar<NCOLS>, dpct_kernel_scalar<2>>>(
+                    sycl::nd_range<3>(sycl::range(1, 1, b) * sycl::range(1, 8, 16), sycl::range(1, 8, 16)),
+                    [=](sycl::nd_item<3>) [[sycl::reqd_sub_group_size(16)]] { native_mmvq_wide_rpw_kernel<F, NCOLS, 2, 16>(w, x, y, n_in, n_out); });
+                return;
+            }
+            if (rpw == 1) {
+                const unsigned b = unsigned((std::size_t(n_out) + 7) / 8);
+                strata::kprof::kp(s, __FILE__, __func__, __LINE__)->template parallel_for<dpct_kernel_name<class native_mmvq_wide_sg16_rpw, F, dpct_kernel_scalar<NCOLS>, dpct_kernel_scalar<1>>>(
+                    sycl::nd_range<3>(sycl::range(1, 1, b) * sycl::range(1, 8, 16), sycl::range(1, 8, 16)),
+                    [=](sycl::nd_item<3>) [[sycl::reqd_sub_group_size(16)]] { native_mmvq_wide_rpw_kernel<F, NCOLS, 1, 16>(w, x, y, n_in, n_out); });
+                return;
+            }
         }
     }
 #define STRATA_WKR(RP) if (rpw == RP) { \
@@ -2124,14 +2145,15 @@ struct Wide32IQ4NL {
         return r.d * (float) xb->ds[0] * (float) dp4a4(r.hi, ld_q8_16(xb, 1), dp4a4(r.lo, ld_q8_16(xb, 0), 0));
     }
 };
-template <typename F, int NCOLS, int RPW>
+template <typename F, int NCOLS, int RPW, int SG = 32>
 void native_mmvq_wide32_rpw_kernel(const typename F::Block* __restrict__ w, const Q81Block* __restrict__ x,
                                    float* __restrict__ y, int n_in, int n_out) {
+    constexpr int SGS = 128 / SG;
     auto item = sycl::ext::oneapi::this_work_item::get_nd_item<3>();
     const int lane = int(item.get_local_id(2)), warp = int(item.get_local_id(1));
-    const int row0 = (int(item.get_group(2)) * WARPS + warp) * RPW;
+    const int row0 = (int(item.get_group(2)) * SGS + warp) * RPW;
     if (row0 >= n_out) return;
-    constexpr int BPS = WARP / F::LPB;
+    constexpr int BPS = SG / F::LPB;
     const int blocks_per_row = n_in / 32;
     const int l = lane % F::LPB, sub = lane / F::LPB;
     const typename F::Block* wr[RPW];
@@ -2156,7 +2178,7 @@ void native_mmvq_wide32_rpw_kernel(const typename F::Block* __restrict__ w, cons
         for (int j = 0; j < NCOLS; ++j) {
             float v = acc[r][j];
 #pragma unroll
-            for (int o = WARP / 2; o > 0; o >>= 1) v += sycl::permute_group_by_xor(sg, v, o);
+            for (int o = SG / 2; o > 0; o >>= 1) v += sycl::permute_group_by_xor(sg, v, o);
             if (lane == 0 && row0 + r < n_out) y[std::size_t(j) * n_out + row0 + r] = v;
         }
 }
@@ -2195,6 +2217,23 @@ void launch_wide32(const void* weights, const void* x_q8_1, float* y, int n_in, 
     const auto* w = static_cast<const typename F::Block*>(weights);
     const auto* x = static_cast<const Q81Block*>(x_q8_1);
     const int rpw = wide_32_rpw();
+    static const bool sg16 = strata::bm_default_on("STRATA_MMVQ_WIDE32_SG16", s->get_device(), true);
+    if (sg16 && strata::intel_gpu_gen(s->get_device()) == strata::IntelGpuGen::Battlemage) {
+        if (rpw == 2 && n_out >= 16) {
+            const unsigned b = unsigned((std::size_t(n_out) + 15) / 16);
+            strata::kprof::kp(s, __FILE__, __func__, __LINE__)->template parallel_for<dpct_kernel_name<class native_mmvq_wide32_sg16_rpw, F, dpct_kernel_scalar<NCOLS>, dpct_kernel_scalar<2>>>(
+                sycl::nd_range<3>(sycl::range(1, 1, b) * sycl::range(1, 8, 16), sycl::range(1, 8, 16)),
+                [=](sycl::nd_item<3>) [[sycl::reqd_sub_group_size(16)]] { native_mmvq_wide32_rpw_kernel<F, NCOLS, 2, 16>(w, x, y, n_in, n_out); });
+            return;
+        }
+        if (rpw == 1 && n_out >= 8) {
+            const unsigned b = unsigned((std::size_t(n_out) + 7) / 8);
+            strata::kprof::kp(s, __FILE__, __func__, __LINE__)->template parallel_for<dpct_kernel_name<class native_mmvq_wide32_sg16_rpw, F, dpct_kernel_scalar<NCOLS>, dpct_kernel_scalar<1>>>(
+                sycl::nd_range<3>(sycl::range(1, 1, b) * sycl::range(1, 8, 16), sycl::range(1, 8, 16)),
+                [=](sycl::nd_item<3>) [[sycl::reqd_sub_group_size(16)]] { native_mmvq_wide32_rpw_kernel<F, NCOLS, 1, 16>(w, x, y, n_in, n_out); });
+            return;
+        }
+    }
 #define STRATA_W32R(RP) if (rpw == RP && n_out >= WARPS * RP) { \
         const unsigned b = unsigned((std::size_t(n_out) + WARPS * RP - 1) / (WARPS * RP)); \
         strata::kprof::kp(s, __FILE__, __func__, __LINE__)->template parallel_for<dpct_kernel_name<class native_mmvq_wide32_rpw, F, dpct_kernel_scalar<NCOLS>, dpct_kernel_scalar<RP>>>( \
@@ -3034,13 +3073,14 @@ void native_mmvq_q6k_planar_kernel(const uint8_t* __restrict__ qlp, const uint8_
     }
 }
 
-template <int NCOLS, int RPW>
+template <int NCOLS, int RPW, int SG = 32>
 void native_mmvq_q6k_planar_rpw_kernel(const uint8_t* __restrict__ qlp, const uint8_t* __restrict__ qhp,
                                        const uint8_t* __restrict__ scp, const sycl::half* __restrict__ dp,
                                        const Q81Block* __restrict__ x, float* __restrict__ y, int n_in, int n_out) {
+    constexpr int SGS = 128 / SG;
     auto item = sycl::ext::oneapi::this_work_item::get_nd_item<3>();
     const int lane = int(item.get_local_id(2)), warp = int(item.get_local_id(1));
-    const int row0 = (int(item.get_group(2)) * WARPS + warp) * RPW;
+    const int row0 = (int(item.get_group(2)) * SGS + warp) * RPW;
     if (row0 >= n_out) return;
     const int blocks_per_row = n_in / QK, x_stride = n_in / Q8K;
     const int g = lane & 7, sub = lane >> 3;
@@ -3049,7 +3089,7 @@ void native_mmvq_q6k_planar_rpw_kernel(const uint8_t* __restrict__ qlp, const ui
     const int bq8_offset = 4 * (g >> 2) + ((g & 3) >> 1);
     const int u_int4 = g & 1;
     float acc[RPW][NCOLS] = {};
-    for (int kbx = sub; kbx < blocks_per_row; kbx += WARP / 8) {
+    for (int kbx = sub; kbx < blocks_per_row; kbx += SG / 8) {
         const int kby = kbx * (QK / Q8K);
         sycl::int4 ql4[RPW], qh4[RPW];
         float dsc0[RPW], dsc1[RPW];
@@ -3100,7 +3140,7 @@ void native_mmvq_q6k_planar_rpw_kernel(const uint8_t* __restrict__ qlp, const ui
         for (int j = 0; j < NCOLS; ++j) {
             float v = acc[r][j];
 #pragma unroll
-            for (int o = WARP / 2; o > 0; o >>= 1) v += sycl::permute_group_by_xor(sg, v, o);
+            for (int o = SG / 2; o > 0; o >>= 1) v += sycl::permute_group_by_xor(sg, v, o);
             if (lane == 0 && row0 + r < n_out) y[std::size_t(j) * n_out + row0 + r] = v;
         }
 }
@@ -3115,6 +3155,23 @@ void q6_planar_launch(const Q6Planar& w, const Q81Block* x, float* y, dpct::queu
     const sycl::half* d = w.d;
     const int n_in = w.n_in, n_out = w.n_out;
     const int rpw = q6_planar_rpw();
+    static const bool sg16 = strata::bm_default_on("STRATA_Q6_PLANAR_SG16", s->get_device(), true);
+    if (sg16 && strata::intel_gpu_gen(s->get_device()) == strata::IntelGpuGen::Battlemage) {
+        if (rpw == 2) {
+            const unsigned b = unsigned((std::size_t(n_out) + 15) / 16);
+            strata::kprof::kp(s, __FILE__, __func__, __LINE__)->template parallel_for<dpct_kernel_name<class native_mmvq_q6k_planar_sg16_rpw, dpct_kernel_scalar<NCOLS>, dpct_kernel_scalar<2>>>(
+                sycl::nd_range<3>(sycl::range(1, 1, b) * sycl::range(1, 8, 16), sycl::range(1, 8, 16)),
+                [=](sycl::nd_item<3>) [[sycl::reqd_sub_group_size(16)]] { native_mmvq_q6k_planar_rpw_kernel<NCOLS, 2, 16>(ql, qh, sc, d, x, y, n_in, n_out); });
+            return;
+        }
+        if (rpw == 1) {
+            const unsigned b = unsigned((std::size_t(n_out) + 7) / 8);
+            strata::kprof::kp(s, __FILE__, __func__, __LINE__)->template parallel_for<dpct_kernel_name<class native_mmvq_q6k_planar_sg16_rpw, dpct_kernel_scalar<NCOLS>, dpct_kernel_scalar<1>>>(
+                sycl::nd_range<3>(sycl::range(1, 1, b) * sycl::range(1, 8, 16), sycl::range(1, 8, 16)),
+                [=](sycl::nd_item<3>) [[sycl::reqd_sub_group_size(16)]] { native_mmvq_q6k_planar_rpw_kernel<NCOLS, 1, 16>(ql, qh, sc, d, x, y, n_in, n_out); });
+            return;
+        }
+    }
 #define STRATA_Q6PR(RP) if (rpw == RP) { \
         const unsigned b = unsigned((std::size_t(n_out) + WARPS * RP - 1) / (WARPS * RP)); \
         strata::kprof::kp(s, __FILE__, __func__, __LINE__)->template parallel_for<dpct_kernel_name<class native_mmvq_q6k_planar_rpw, dpct_kernel_scalar<NCOLS>, dpct_kernel_scalar<RP>>>( \
