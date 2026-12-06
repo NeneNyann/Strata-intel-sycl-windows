@@ -59,9 +59,12 @@ inline bool geometry_from_gguf(const strata::GgufFile& meta, ModelGeometry& g, i
     num("ssm.time_step_rank", g.ssm_v_heads);
     num("ssm.inner_size", g.ssm_value_dim);
     num("full_attention_interval", g.qsa_interval);
+    // An in-file MTP block is not part of the trunk: Qwen4-35B-A3B ships blk.40 (nextn_predict_layers 1) after its
+    // 40 trunk layers, exactly as the qwen35moe files do.  Both families carry the key the same way, and a file
+    // without it has no MTP block (the defaults above stay).
+    num("nextn_predict_layers", g.n_mtp_layers);
     g.head_dim = key_length;
     if (family == strata::ModelFamily::Qwen35Moe) {
-        num("nextn_predict_layers", g.n_mtp_layers);
         // #6522: Ollama/llama.cpp GGUFs may encode attention.head_count_kv (and head_count) as a per-layer array
         // (e.g. [0,0,0,2] x 10); resolve via the shared helper so we never fall back to entry 0 or defaults.
         std::string per_err = strata::read_qwen35moe_layer_int(meta, "qwen35moe.attention.head_count", block_count,
@@ -103,7 +106,9 @@ inline bool geometry_from_gguf(const strata::GgufFile& meta, ModelGeometry& g, i
 
 /// The first geometry field that differs from the shapes this engine's kernels are built for (ModelGeometry's
 /// defaults, Flash-Next's), as "<what> is <got>, this engine's kernels are built for <want>"; empty when none.
-/// n_expert and top-k are run-time sizes (the Coder ships 256 experts) and n_vocab is the embedding's business.
+/// n_expert and top-k are run-time sizes (the Coder ships 256 experts), n_vocab is the embedding's business, and the
+/// in-file MTP block count is a property of the model file (Qwen4-35B-A3B ships one; the drafter loads it), not a
+/// shape the kernels are compiled for.
 inline std::string compiled_geometry_mismatch(const ModelGeometry& g) {
     const ModelGeometry& c = kCompiledGeometry;
     if (g.family != c.family)
@@ -132,7 +137,6 @@ inline std::string compiled_geometry_mismatch(const ModelGeometry& g) {
         {"hyper_connection.low_rank", g.hc_lr, c.hc_lr},
         {"expert_feed_forward_length", g.n_ff, c.n_ff},
         {"expert_shared_feed_forward_length", g.n_ff_shexp, c.n_ff_shexp},
-        {"the in-file MTP layers", g.n_mtp_layers, c.n_mtp_layers},
     };
     for (const F& f : fields)
         if (f.got != f.want) {

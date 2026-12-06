@@ -735,7 +735,9 @@ void launch_qsa_merge_two_stage_partial(const float* part_acc,
     const float* part_m, const float* part_l, int n_chunks,
     float* group_acc, float* group_m, float* group_l, int n_groups,
     float* out, sycl::queue* queue) {
-    static_assert(HD == 256 && G == 12 && THREADS == 256);
+    static_assert(HD == 256 && G % 4 == 0 && G <= 16 && THREADS == 256,
+                  "qsa_decode_attn: the two-stage merge is launched for 24 query heads (G = 12 on Flash-Next); "
+                  "other shapes take the gated path below");
     auto props = sycl::ext::oneapi::experimental::properties{};
     queue->parallel_for<QsaMergeTwoStagePartial>(
         sycl::nd_range<3>(sycl::range<3>(1, 1, size_t(24) * n_groups * THREADS),
