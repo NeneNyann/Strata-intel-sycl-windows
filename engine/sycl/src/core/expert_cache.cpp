@@ -26,6 +26,15 @@
 #include <utility>
 #include <cstring>
 
+#if defined(_WIN32)
+#define WIN32_LEAN_AND_MEAN
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#include <dxgi1_4.h>
+#endif
+
 namespace strata::core {
 
 // Local (card) memory this process holds, from the DRM clients' fdinfo (i915: drm-total-local0, xe: drm-total-vram0).
@@ -142,6 +151,38 @@ size_t uma_free_bytes(size_t total_b) {
 // not to rely on cudaMemGetInfo alone but to count the memory the OS can reclaim.  Swap is not counted here (unlike
 // NVIDIA's reference snippet): an expert cache that pushes the system into swap would be far slower than a smaller one.
 // On an integrated GPU (#6448) the figure is uma_free_bytes(), capped at the device's global memory.
+// The WDDM budget for the card's local segment: what this process may still allocate.  When Level Zero's
+// ext_intel_free_memory is unsupported on Windows (free reports 0), DXGI is what Windows itself enforces
+// (it already counts other processes and the WDDM reservation).  0 = not available.
+#if defined(_WIN32)
+static size_t win_free_vram_bytes() {
+    IDXGIFactory1* factory = nullptr;
+    if (FAILED(CreateDXGIFactory1(__uuidof(IDXGIFactory1), reinterpret_cast<void**>(&factory))) || factory == nullptr)
+        return 0;
+    size_t best = 0;
+    for (UINT i = 0;; ++i) {
+        IDXGIAdapter1* adapter = nullptr;
+        if (factory->EnumAdapters1(i, &adapter) == DXGI_ERROR_NOT_FOUND || adapter == nullptr) break;
+        DXGI_ADAPTER_DESC1 desc{};
+        if (SUCCEEDED(adapter->GetDesc1(&desc)) && desc.VendorId == 0x8086 && !(desc.Flags & DXGI_ADAPTER_FLAG_SOFTWARE)) {
+            IDXGIAdapter3* a3 = nullptr;
+            if (SUCCEEDED(adapter->QueryInterface(__uuidof(IDXGIAdapter3), reinterpret_cast<void**>(&a3))) && a3 != nullptr) {
+                DXGI_QUERY_VIDEO_MEMORY_INFO info{};
+                if (SUCCEEDED(a3->QueryVideoMemoryInfo(0, DXGI_MEMORY_SEGMENT_GROUP_LOCAL, &info)) &&
+                    info.Budget > info.CurrentUsage) {
+                    const size_t freeb = static_cast<size_t>(info.Budget - info.CurrentUsage);
+                    if (freeb > best) best = freeb;
+                }
+                a3->Release();
+            }
+        }
+        adapter->Release();
+    }
+    factory->Release();
+    return best;
+}
+#endif
+
 size_t device_free_bytes() try {
     size_t free_b = 0, total_b = 0;
     if (device_unified_memory())
@@ -152,6 +193,18 @@ size_t device_free_bytes() try {
     You may need to adjust the code.
     */
     dpct::get_current_device().get_memory_info(free_b, total_b);
+#if defined(_WIN32)
+    // Windows WDDM fallback when ext_intel_free_memory reports 0 free while total is known.
+    if (free_b == 0 && total_b > 0)
+        if (const size_t dxgi = win_free_vram_bytes(); dxgi > 0) {
+            static std::atomic<bool> said{false};
+            if (!said.exchange(true))
+                std::fprintf(stderr, "strata: the driver reports no free card memory (ext_intel_free_memory unsupported); "
+                                     "sizing from the DXGI WDDM budget (%.2f GiB available)\n",
+                             (double) dxgi / 1073741824.0);
+            free_b = dxgi;
+        }
+#endif
     // An Arc on the xe driver whose Level Zero has no ext_intel_free_memory reports 0 free (Arc A770 16 GB, xe, #1545):
     // --expert-cache auto then sized its caches from 0 bytes.  0 with a known total means "the driver does not know", so on
     // Linux (xe is Linux-only) the card's total less what this process holds (the DRM fdinfo, as for the A750/i915 below)
