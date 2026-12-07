@@ -75,53 +75,58 @@ combine(const float *__restrict__ parts, const float *__restrict__ weights,
     }
     output[col] = sum;
 }
-__dpct_inline__ void combine_k10_vec4(const sycl::float4 *__restrict__ parts4,
-                                      const float *__restrict__ weights,
-                                      const sycl::float4 *__restrict__ shared4,
-                                      sycl::float4 *__restrict__ output4,
-                                      int64_t n4) {
+template <int K_EXP, bool GATED = false>
+__dpct_inline__ void combine_k_vec4(const sycl::float4 *__restrict__ parts4,
+                                    const float *__restrict__ weights,
+                                    const sycl::float4 *__restrict__ shared4,
+                                    const float *__restrict__ sg,
+                                    sycl::float4 *__restrict__ output4,
+                                    int64_t n4) {
     auto item_ct1 = sycl::ext::oneapi::this_work_item::get_nd_item<3>();
     const int64_t tk = item_ct1.get_group(1);
-    parts4 += tk * KU * n4;
-    weights += tk * KU;
+    parts4 += tk * K_EXP * n4;
+    weights += tk * K_EXP;
     shared4 += tk * n4;
     output4 += tk * n4;
     const int64_t c4 =
         int64_t(item_ct1.get_group(2)) * item_ct1.get_local_range(2) +
         item_ct1.get_local_id(2);
     if (c4 >= n4) return;
-    /*
-    DPCT1098: The '*' expression is used instead of the __ldg call. These
-    two expressions do not provide the exact same functionality. Check the
-    generated code for potential precision and/or performance issues.
-    */
     const float w0 = *(weights + 0);
     const sycl::float4 p0 = parts4[c4];
     sycl::float4 sum =
         sycl::float4(p0.x() * w0, p0.y() * w0, p0.z() * w0, p0.w() * w0);
 #pragma unroll
-    for (int expert = 1; expert < KU; ++expert) {
-        /*
-        DPCT1098: The '*' expression is used instead of the __ldg call.
-        These two expressions do not provide the exact same functionality. Check
-        the generated code for potential precision and/or performance issues.
-        */
+    for (int expert = 1; expert < K_EXP; ++expert) {
         const float w = *(weights + expert);
         const sycl::float4 p = parts4[int64_t(expert) * n4 + c4];
-        // the documented contract spelled out: the first product rounded, then one FMA per expert in order. Left to the
-        // compiler's contraction, a build may fuse a different product (gfx1151: the float4 kernel then differed from the
-        // scalar one, native_multi_parity)
         sum.x() = sycl::fma((float)(p.x()), (float)w, sum.x());
         sum.y() = sycl::fma((float)(p.y()), (float)w, sum.y());
         sum.z() = sycl::fma((float)(p.z()), (float)w, sum.z());
         sum.w() = sycl::fma((float)(p.w()), (float)w, sum.w());
     }
     const sycl::float4 sh = shared4[c4];
-    sum.x() += sh.x();
-    sum.y() += sh.y();
-    sum.z() += sh.z();
-    sum.w() += sh.w();
+    if constexpr (GATED) {
+#pragma clang fp contract(off)
+        const float g = 1.0f / (1.0f + sycl::native::exp(-sg[tk]));
+        sum.x() += sh.x() * g;
+        sum.y() += sh.y() * g;
+        sum.z() += sh.z() * g;
+        sum.w() += sh.w() * g;
+    } else {
+        sum.x() += sh.x();
+        sum.y() += sh.y();
+        sum.z() += sh.z();
+        sum.w() += sh.w();
+    }
     output4[c4] = sum;
+}
+__dpct_inline__ void combine_k10_vec4(const sycl::float4 *__restrict__ parts4,
+                                      const float *__restrict__ weights,
+                                      const sycl::float4 *__restrict__ shared4,
+                                      sycl::float4 *__restrict__ output4,
+                                      int64_t n4) {
+    combine_k_vec4<KU, false>(parts4, weights, shared4, nullptr, output4, n4);
 }
 bool valid_span(const void* p, size_t bytes) {
     const auto address = reinterpret_cast<uintptr_t>(p);
@@ -214,13 +219,12 @@ void native_moe_combine_multi(const float* parts, const float* weights, const fl
                               int64_t n_embd, int64_t k, int n_tok, void* stream) {
     if (!stream || n_embd <= 0 || k < 1 || k > 15 || n_tok < 1)
         throw std::invalid_argument("native MoE combine (multi) requires a stream, width, 1..15 experts, tokens");
-    if (k == KU && shared != nullptr && (n_embd & 3) == 0 &&
+    if ((k == KU || k == 8) && shared != nullptr && (n_embd & 3) == 0 &&
         (((uintptr_t) parts | (uintptr_t) shared | (uintptr_t) output) & 15u) == 0) {
         const int64_t n4 = n_embd >> 2;
-        {
-            auto exp_props = sycl::ext::oneapi::experimental::properties{
-                sycl::ext::oneapi::experimental::use_root_sync};
-
+        auto exp_props = sycl::ext::oneapi::experimental::properties{
+            sycl::ext::oneapi::experimental::use_root_sync};
+        if (k == KU) {
             strata::kprof::kp(strata::q_of(stream), __FILE__, __func__, __LINE__)
                 ->template parallel_for<dpct_kernel_name<class combine_k10_vec4_44a528>>(
                     sycl::nd_range<3>(sycl::range(1, (unsigned)n_tok,
@@ -232,6 +236,21 @@ void native_moe_combine_multi(const float* parts, const float* weights, const fl
                             reinterpret_cast<const sycl::float4 *>(parts),
                             weights,
                             reinterpret_cast<const sycl::float4 *>(shared),
+                            reinterpret_cast<sycl::float4 *>(output), n4);
+                    });
+        } else {
+            strata::kprof::kp(strata::q_of(stream), __FILE__, __func__, __LINE__)
+                ->template parallel_for<dpct_kernel_name<class combine_k8_vec4_sycl>>(
+                    sycl::nd_range<3>(sycl::range(1, (unsigned)n_tok,
+                                                  unsigned((n4 + 127) / 128)) *
+                                          sycl::range(1, 1, 128),
+                                      sycl::range(1, 1, 128)),
+                    exp_props, [=](sycl::nd_item<3> item_ct1) {
+                        combine_k_vec4<8, false>(
+                            reinterpret_cast<const sycl::float4 *>(parts),
+                            weights,
+                            reinterpret_cast<const sycl::float4 *>(shared),
+                            nullptr,
                             reinterpret_cast<sycl::float4 *>(output), n4);
                     });
         }
@@ -283,7 +302,26 @@ void native_moe_combine_multi_hits_gated(const float* hits, const float* weights
                                          void* stream) {
     if (!stream || n_embd <= 0 || k < 1 || k > 15 || n_tok < 1 || !shared || !shared_gate)
         throw std::invalid_argument("native MoE combine (hits, gated) requires a stream, width, 1..15 experts, tokens");
-    {
+    if (k == 8 && (n_embd & 3) == 0 &&
+        (((uintptr_t) hits | (uintptr_t) shared | (uintptr_t) output) & 15u) == 0) {
+        const int64_t n4 = n_embd >> 2;
+        auto exp_props = sycl::ext::oneapi::experimental::properties{
+            sycl::ext::oneapi::experimental::use_root_sync};
+        strata::kprof::kp(strata::q_of(stream), __FILE__, __func__, __LINE__)
+            ->template parallel_for<dpct_kernel_name<class combine_k8_vec4_gated_sycl>>(
+                sycl::nd_range<3>(sycl::range(1, (unsigned)n_tok,
+                                              unsigned((n4 + 127) / 128)) *
+                                      sycl::range(1, 1, 128),
+                                  sycl::range(1, 1, 128)),
+                exp_props, [=](sycl::nd_item<3> item_ct1) {
+                    combine_k_vec4<8, true>(
+                        reinterpret_cast<const sycl::float4 *>(hits),
+                        weights,
+                        reinterpret_cast<const sycl::float4 *>(shared),
+                        shared_gate,
+                        reinterpret_cast<sycl::float4 *>(output), n4);
+                });
+    } else {
         auto exp_props = sycl::ext::oneapi::experimental::properties{
             sycl::ext::oneapi::experimental::use_root_sync};
 

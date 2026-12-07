@@ -393,6 +393,21 @@ if(MSVC)
 endif()
 target_link_libraries(strata PRIVATE strata_engine strata_prefill strata_spec)
 
+# oneMKL's SYCL GPU JIT bridge (mkl_sycl.lib, pulled in by -qmkl=sequential) calls the OpenCL loader's
+# clGetProgramInfo / clCreateKernel / clReleaseKernel.  oneAPI ships the import library; without it the link of
+# strata.exe fails with LNK2019 on those three symbols.
+if(WIN32)
+  # the expert cache's DXGI fallback for free VRAM (expert_cache.cpp): ext_intel_free_memory is unsupported here
+  target_link_libraries(strata PRIVATE dxgi)
+  find_library(STRATA_OPENCL_LIB OpenCL
+    PATHS "$ENV{ONEAPI_ROOT}/compiler/latest/lib" "$ENV{ONEAPI_ROOT}/latest/lib")
+  if(STRATA_OPENCL_LIB)
+    target_link_libraries(strata PRIVATE ${STRATA_OPENCL_LIB})
+  else()
+    message(WARNING "Strata SYCL: OpenCL.lib not found; mkl_sycl's JIT bridge will fail to link")
+  endif()
+endif()
+
 # --- the kernel parity self-tests (each runs on the card and compares against a CPU reference) ---------------------
 if(STRATA_SYCL_PARITY)   # (the option is declared above, next to STRATA_OWN_CPU_QUANT: it decides whether ggml is configured)
   enable_testing()

@@ -3045,6 +3045,8 @@ int main(int argc, char **argv) try {
     }
     strata::core::NativeEmbed native_embed;
     if (native_pack) {
+        // A native (IQ) pack's decode goes through the verify windows: the ordinary token loop is not wired for it
+        // (token-graph capture refuses served tensors, and `session_token` has no CPU-pool hook).  Hence T >= 2.
         if (o.native_preset.empty() || o.spec < 2 || o.keep_canonical ||
             (o.prefill_chunk <= 0 && o.tokens.size() > 1)) {
             std::fprintf(stderr, "strata generate: %s is a native (IQ) pack: it needs --native SHARD1, --spec T (T >= 2) "
@@ -14264,6 +14266,8 @@ int main(int argc, char **argv) try {
                         ver.ms_commit / rounds,
                         (double) (drive.d.multi_misses - misses0) / (double) (rounds * g.n_layers),
                         (double) (drive.d.multi_entries - entries0) / (double) (rounds * g.n_layers));
+        if (const std::string pr = ver.profile_report(); !pr.empty())
+            std::printf("%-24s%s\n", "verify GPU stages", pr.c_str());
         if (rounds > 0)
             std::printf("%-24s gate/up %.3f  quantize %.3f  down %.3f ms/round; %.1f GB/s over the rows phases; "
                         "CPU pool call %.3f ms/round\n", "pool multi", pool.ms_multi_gu / rounds,

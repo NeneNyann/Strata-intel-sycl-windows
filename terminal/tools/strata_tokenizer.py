@@ -143,6 +143,9 @@ def pre_tokenizer_kind(pre) -> str | None:
     p = "qwen35" if pre is None or pre == "" else str(pre)
     if p == "qwen35":
         return "qwen35"
+    if p == "qwen4":
+        # Qwen4-35B-A3B (llama.cpp PR #33626): the qwen35 pattern with ignore_merges on a tiktoken vocabulary.
+        return "qwen4"
     if p == "qwen2":
         return "qwen2"
     if p.startswith("deepseek"):
@@ -157,7 +160,7 @@ class Tokenizer:
                  pre: str = "qwen35", special_ids: dict[str, int] | None = None):
         self.tokens = tokens
         self.pre = pre
-        self.ignore_merges = pre in O200K_PRES
+        self.ignore_merges = pre in O200K_PRES or pre == "qwen4"
         if pre_tokenizer_kind(pre) is None:
             # Not a fallback: another model's pre-tokenizer splits text differently, so encoding with the qwen35 rule would
             # change every prompt without any error (llama.cpp has one rule per `tokenizer.ggml.pre` type for the same reason).
