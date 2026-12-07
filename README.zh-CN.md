@@ -1,5 +1,10 @@
 # Strata — Windows Intel Arc SYCL
 
+> [!IMPORTANT]
+> **本仓库已归档。** Strata 上游现已提供适用于 Intel Arc 的原生 Windows SYCL 引擎包。新安装和后续更新请前往 [Strata 上游仓库](https://github.com/Niko1221/Strata)。
+>
+> 以下文档对应本分支的最终版本 **Strata 0.2.22（引擎 0.1.69）**。
+
 [English](README.md) | 简体中文
 
 这是 [Niko1221/Strata](https://github.com/Niko1221/Strata) 的自用 fork，主要用于在 **Windows 原生环境下使用 Intel Arc 显卡**运行 Qwen3.8-Flash-Next。保留原项目的 WebUI、OpenAI / Anthropic API 和 MCP 工具支持，加入 Windows SYCL 构建、GPU 图像编码及 release 安装包。

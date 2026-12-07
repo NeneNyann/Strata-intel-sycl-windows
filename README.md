@@ -1,5 +1,10 @@
 # Strata — Windows Intel Arc SYCL
 
+> [!IMPORTANT]
+> **This fork is archived.** Upstream Strata now publishes native Windows SYCL engine packages for Intel Arc. For new installations and updates, use [upstream Strata](https://github.com/Niko1221/Strata).
+>
+> The documentation below covers this fork’s final release, **Strata 0.2.22 (engine 0.1.69)**.
+
 English | [简体中文](README.zh-CN.md)
 
 A personal fork of [Niko1221/Strata](https://github.com/Niko1221/Strata) for running Qwen3.8-Flash-Next on
